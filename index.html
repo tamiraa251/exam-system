@@ -1,0 +1,573 @@
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, collection, doc, setDoc, getDoc, 
+  onSnapshot, query, addDoc, updateDoc, deleteDoc 
+} from 'firebase/firestore';
+import { 
+  getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken 
+} from 'firebase/auth';
+import { 
+  BookOpen, User, Settings, Plus, ClipboardList, BarChart3, LogOut, 
+  Key, QrCode, CheckCircle2, XCircle, Clock, Send, Trophy, 
+  ChevronRight, Sparkles, Loader2, Hash, Printer, Camera, 
+  LayoutDashboard, FileText, Zap, ShieldCheck, PieChart, Moon, Sun, 
+  Timer, AlertCircle, Map, Stars, RefreshCw, Home, PartyPopper, Smile, Frown, Leaf, Monitor, Languages
+} from 'lucide-react';
+
+// --- Firebase Configuration ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'smart-exam-portal';
+const apiKey = ""; 
+
+const AIService = {
+  generateQuestions: async (topic, count = 5, isLanguageExam = false) => {
+    // Хэлний шалгалт бол өгүүлбэр зүй, дүрмийн асуултуудад илүү анхаарна
+    const systemPrompt = isLanguageExam 
+      ? `Та бол хэл шинжлэлийн AI шинжээч. Өгөгдсөн хэлний (сэдэв) хүрээнд өгүүлбэр зүй, орчуулга, зөв бичгийн дүрмийн тест боловсруулна. Зөвхөн JSON формат: { "questions": [{ "text": "Асуулт/Өгүүлбэр", "options": ["A", "B", "C", "D"], "correct": 0, "points": 5 }] }. Хариултандаа JSON-оос өөр тайлбар текст бүү оруул.`
+      : `Та бол боловсролын салбарын AI туслах. Хэрэглэгчийн өгсөн сэдвийн дагуу тест боловсруулна. Зөвхөн JSON формат: { "questions": [{ "text": "Асуулт", "options": ["A", "B", "C", "D"], "correct": 0, "points": 5 }] }. Хариултандаа JSON-оос өөр тайлбар текст бүү оруул.`;
+    
+    const userPrompt = isLanguageExam
+      ? `${topic} хэлний түвшин тогтоох, өгүүлбэр зүйн ${count} ширхэг тест зохиож өгнө үү. Асуултууд нь өгүүлбэр дээр ажиллах, нөхөх эсвэл орчуулга байж болно.`
+      : `${topic} сэдвийн хүрээнд ${count} ширхэг сонгох тест зохиож өгнө үү. (Mongolian language)`;
+    
+    try {
+      const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: userPrompt }] }],
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          generationConfig: { 
+            responseMimeType: "application/json",
+            temperature: 0.7
+          }
+        })
+      });
+
+      if (!response.ok) throw new Error('Network response was not ok');
+
+      const result = await response.json();
+      const rawText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (!rawText) throw new Error('No content received from AI');
+
+      const cleanedText = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
+      
+      return JSON.parse(cleanedText).questions;
+    } catch (error) {
+      console.error("AI Generation Error:", error);
+      throw error;
+    }
+  }
+};
+
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [view, setView] = useState('landing'); 
+  const [activeExam, setActiveExam] = useState(null);
+  const [exams, setExams] = useState([]);
+  const [results, setResults] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [darkMode, setDarkMode] = useState(false);
+  const [showSuccessOverlay, setShowSuccessOverlay] = useState(false);
+  const [lastResult, setLastResult] = useState(null);
+
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) {
+        console.error("Auth error:", e);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, u => { 
+      setUser(u); 
+      setLoading(false); 
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    const unsubExams = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'exams'), s => 
+      setExams(s.docs.map(d => ({ id: d.id, ...d.data() }))), e => console.error(e));
+    const unsubRes = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'results'), s => 
+      setResults(s.docs.map(d => ({ id: d.id, ...d.data() }))), e => console.error(e));
+    return () => { unsubExams(); unsubRes(); };
+  }, [user]);
+
+  const handleStartExam = (exam) => {
+    setActiveExam(exam);
+    setShowSuccessOverlay(true);
+    setTimeout(() => {
+      setShowSuccessOverlay(false);
+      setView('taking');
+    }, 2500);
+  };
+
+  const handleFinishExam = (result) => {
+    setLastResult(result);
+    setView('result');
+  };
+
+  if (loading) return <div className="min-h-screen flex items-center justify-center bg-emerald-50"><Loader2 className="animate-spin text-emerald-600" size={40} /></div>;
+
+  return (
+    <div className={`min-h-screen transition-colors duration-500 font-sans ${darkMode ? 'bg-slate-900 text-white' : 'bg-[#f8faf7] text-slate-900'}`}>
+      {showSuccessOverlay && (
+        <div className="fixed inset-0 z-[1000] bg-emerald-600 flex flex-col items-center justify-center text-white animate-in fade-in duration-500">
+          <div className="absolute inset-0 overflow-hidden opacity-30">
+            {[...Array(20)].map((_, i) => (
+              <Stars key={i} className="absolute animate-pulse" style={{
+                top: `${Math.random() * 100}%`,
+                left: `${Math.random() * 100}%`,
+                animationDelay: `${Math.random() * 2}s`,
+                width: `${Math.random() * 20 + 10}px`
+              }} />
+            ))}
+          </div>
+          <div className="relative text-center space-y-4 animate-in zoom-in-50 duration-700">
+             <Trophy size={120} className="mx-auto text-yellow-300 drop-shadow-[0_0_20px_rgba(253,224,71,0.5)]" />
+             <h1 className="text-6xl md:text-8xl font-black tracking-tighter uppercase italic">Амжилт хүсье!</h1>
+             <p className="text-xl md:text-2xl font-bold opacity-80 uppercase tracking-widest">{activeExam?.studentName}, чи чадна!</p>
+          </div>
+        </div>
+      )}
+
+      <nav className={`fixed top-0 left-0 right-0 z-[100] px-6 py-3 flex justify-between items-center transition-all duration-300 ${darkMode ? 'bg-slate-900/95 border-b border-slate-700 backdrop-blur-md' : 'bg-white/95 border-b border-emerald-100 backdrop-blur-md shadow-sm'}`}>
+        <div className="flex items-center gap-2 cursor-pointer scale-95 origin-left" onClick={() => setView('landing')}>
+          <div className="bg-emerald-600 p-2 rounded-xl text-white shadow-md"><Monitor size={20} /></div>
+          <span className={`font-black text-2xl tracking-tighter uppercase ${darkMode ? 'text-white' : 'bg-clip-text text-transparent bg-gradient-to-r from-emerald-600 to-green-600'}`}>Smart Exam</span>
+        </div>
+        
+        <div className="flex items-center gap-3">
+          <button onClick={() => setDarkMode(!darkMode)} className={`p-2.5 rounded-full transition-colors ${darkMode ? 'bg-slate-800 text-yellow-400' : 'bg-emerald-50 text-emerald-600 hover:bg-emerald-100'}`}>
+            {darkMode ? <Sun size={18} /> : <Moon size={18} />}
+          </button>
+          {user && view !== 'landing' && (
+            <button onClick={() => setView('landing')} className="flex items-center gap-2 px-5 py-2.5 rounded-2xl text-sm font-bold hover:bg-rose-50 hover:text-rose-600 transition-all border border-transparent hover:border-rose-100">
+              <LogOut size={18} /> <span className="hidden sm:inline">Гарах</span>
+            </button>
+          )}
+        </div>
+      </nav>
+
+      <main className={`max-w-7xl mx-auto p-6 md:p-10 ${view === 'landing' ? '' : 'pt-24 md:pt-28'}`}>
+        {view === 'landing' && <LandingPage setView={setView} darkMode={darkMode} />}
+        {view === 'teacher' && <TeacherDashboard exams={exams} results={results} darkMode={darkMode} />}
+        {view === 'student' && <StudentPortal exams={exams} results={results.filter(r => r.studentId === user?.uid)} onStart={handleStartExam} darkMode={darkMode} />}
+        {view === 'taking' && activeExam && <ExamSession exam={activeExam} onFinish={handleFinishExam} user={user} darkMode={darkMode} />}
+        {view === 'result' && lastResult && <ResultSummary result={lastResult} onBack={() => setView('student')} darkMode={darkMode} />}
+      </main>
+    </div>
+  );
+}
+
+function LandingPage({ setView, darkMode }) {
+  return (
+    <div className={`relative min-h-screen flex items-center justify-center overflow-hidden transition-colors duration-500 ${darkMode ? 'bg-slate-900' : 'bg-[#f8faf7]'}`}>
+      <div className="absolute inset-0 z-0 overflow-hidden opacity-30 pointer-events-none">
+        <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] rounded-full bg-emerald-100 blur-[140px]" />
+        <div className="absolute bottom-[-10%] right-[-10%] w-[50%] h-[50%] rounded-full bg-green-100 blur-[140px]" />
+      </div>
+
+      <div className="relative z-10 w-full max-w-6xl px-6 text-center space-y-10 pt-12">
+        <div className="space-y-4 animate-in fade-in slide-in-from-bottom-12 duration-1000">
+          <div className={`inline-flex items-center gap-2 px-4 py-2 rounded-full text-[11px] font-black tracking-widest uppercase mb-2 shadow-sm ${darkMode ? 'bg-slate-800 text-emerald-400 border border-slate-700' : 'bg-white text-emerald-600 border border-emerald-100'}`}>
+            <Sparkles size={14} className="text-emerald-500" /> Боловсролын шинэ эрин үе
+          </div>
+          <h1 className={`text-5xl md:text-8xl font-black leading-[1.05] tracking-tighter ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+            Сурч боловсрох <br /><span className="text-emerald-600">Ухаалаг систем</span>
+          </h1>
+          <p className={`text-lg md:text-2xl max-w-3xl mx-auto font-medium leading-relaxed opacity-80 ${darkMode ? 'text-slate-400' : 'text-slate-600'}`}>
+            AI дэмжлэгтэйгээр асуулт үүсгэж, цаг хугацааг удирдаж, <br className="hidden md:block"/> пастель өнгөний тав тухтай орчинд шалгалтаа өгөөрэй.
+          </p>
+        </div>
+
+        <div className="flex flex-col md:flex-row justify-center gap-5 pt-6 animate-in fade-in zoom-in duration-700 delay-300">
+          <button onClick={() => setView('teacher')} className="group relative bg-emerald-600 hover:bg-emerald-700 text-white px-10 py-5 rounded-[2rem] font-black text-xl shadow-xl shadow-emerald-500/20 transition-all hover:scale-105 active:scale-95 flex items-center justify-center gap-3">
+            <Settings size={24} /> 🧑‍🏫 Багш
+          </button>
+          <button onClick={() => setView('student')} className={`px-10 py-5 rounded-[2rem] font-black text-xl shadow-lg transition-all hover:scale-105 active:scale-95 flex items-center justify-center gap-3 border-2 ${darkMode ? 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700' : 'bg-white border-emerald-50 text-emerald-900 hover:bg-emerald-50'}`}>
+            <User size={24} /> 🎓 Сурагч
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TeacherDashboard({ exams, results, darkMode }) {
+  const [tab, setTab] = useState('exams');
+  const [showCreate, setShowCreate] = useState(false);
+  const [isGen, setIsGen] = useState(false);
+  const [isLanguageMode, setIsLanguageMode] = useState(false);
+  const [error, setError] = useState(null);
+  const [examForm, setExamForm] = useState({ title: '', subject: '', duration: 40, qCount: 5, questions: [] });
+
+  const handleAI = async () => {
+    if (!examForm.subject) return;
+    setIsGen(true);
+    setError(null);
+    try {
+      const qs = await AIService.generateQuestions(examForm.subject, examForm.qCount, isLanguageMode);
+      setExamForm(prev => ({ ...prev, questions: qs }));
+    } catch (e) {
+      setError("AI асуулт бэлтгэхэд алдаа гарлаа.");
+    } finally { setIsGen(false); }
+  };
+
+  const saveExam = async () => {
+    if (!examForm.title || examForm.questions.length === 0) return;
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    try {
+      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'exams'), { 
+        ...examForm, 
+        isLanguage: isLanguageMode,
+        code, 
+        createdAt: new Date().toISOString() 
+      });
+      setShowCreate(false);
+      setExamForm({ title: '', subject: '', duration: 40, qCount: 5, questions: [] });
+    } catch (e) { setError("Хадгалахад алдаа гарлаа."); }
+  };
+
+  return (
+    <div className="flex flex-col md:flex-row gap-8">
+      <div className="w-full md:w-72 space-y-3 shrink-0">
+        <button onClick={() => setTab('exams')} className={`w-full flex items-center gap-4 px-6 py-5 rounded-3xl font-black transition-all ${tab === 'exams' ? 'bg-emerald-600 text-white shadow-xl shadow-emerald-500/20' : (darkMode ? 'text-slate-400 hover:bg-slate-800' : 'text-emerald-700 bg-white hover:bg-emerald-50 shadow-sm border border-emerald-50')}`}>
+          <LayoutDashboard size={22} /> Шалгалтууд
+        </button>
+        <button onClick={() => setTab('reports')} className={`w-full flex items-center gap-4 px-6 py-5 rounded-3xl font-black transition-all ${tab === 'reports' ? 'bg-emerald-600 text-white shadow-xl shadow-emerald-500/20' : (darkMode ? 'text-slate-400 hover:bg-slate-800' : 'text-emerald-700 bg-white hover:bg-emerald-50 shadow-sm border border-emerald-50')}`}>
+          <BarChart3 size={22} /> Тайлан
+        </button>
+      </div>
+
+      <div className="flex-1 space-y-8">
+        <div className="flex justify-between items-center">
+          <h2 className="text-4xl font-black tracking-tight">{tab === 'exams' ? 'Шалгалтууд' : 'Тайлан'}</h2>
+          {tab === 'exams' && <button onClick={() => setShowCreate(true)} className="bg-emerald-600 text-white px-8 py-4 rounded-3xl font-black flex items-center gap-2 shadow-xl hover:bg-emerald-700 transition-all hover:scale-105"><Plus size={22} /> Шинэ</button>}
+        </div>
+
+        {tab === 'exams' ? (
+          <div className="grid md:grid-cols-2 gap-8">
+            {exams.map(ex => (
+              <div key={ex.id} className={`p-10 rounded-[3rem] border transition-all hover:shadow-xl ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-emerald-50 shadow-sm'}`}>
+                <div className="flex justify-between items-center mb-6">
+                  <div className="flex items-center gap-2">
+                    <span className={`text-[11px] font-black uppercase tracking-widest px-4 py-1.5 rounded-full ${darkMode ? 'bg-emerald-900/30 text-emerald-400' : 'bg-emerald-50 text-emerald-700'}`}>{ex.subject}</span>
+                    {ex.isLanguage && <span className="bg-blue-100 text-blue-700 text-[10px] px-3 py-1 rounded-full font-black uppercase tracking-widest">Хэлний шалгалт</span>}
+                  </div>
+                  <div className="flex items-center gap-1.5 text-slate-400 text-sm font-bold">
+                    <Clock size={16} /> {ex.duration} мин
+                  </div>
+                </div>
+                <h3 className="text-3xl font-black mb-8 leading-tight">{ex.title}</h3>
+                <div className={`p-6 rounded-[2rem] flex items-center justify-between border ${darkMode ? 'bg-slate-900 border-slate-700' : 'bg-emerald-50/30 border-emerald-100'}`}>
+                   <div>
+                     <p className="text-[11px] font-black text-emerald-600/50 uppercase mb-1">Шалгалтын код</p>
+                     <p className="text-4xl font-mono font-black text-emerald-600 tracking-wider">{ex.code}</p>
+                   </div>
+                   <QrCode size={48} className="text-emerald-200" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className={`rounded-[2.5rem] border overflow-hidden ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-emerald-50 shadow-sm'}`}>
+            <table className="w-full text-left">
+              <thead className={darkMode ? 'bg-slate-900' : 'bg-emerald-50/50'}>
+                <tr>
+                  <th className="p-8 font-black uppercase text-[11px] text-emerald-700 tracking-widest">Сурагч</th>
+                  <th className="p-8 font-black uppercase text-[11px] text-emerald-700 tracking-widest text-center">Дүн</th>
+                  <th className="p-8 font-black uppercase text-[11px] text-emerald-700 tracking-widest text-right">Огноо</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-emerald-50 dark:divide-slate-700">
+                {results.map(r => (
+                  <tr key={r.id} className="hover:bg-emerald-50/30 transition-colors">
+                    <td className="p-8 font-bold text-lg">{r.studentName}</td>
+                    <td className="p-8 text-center">
+                      <span className={`px-5 py-2 rounded-2xl text-sm font-black ${r.percentage >= 90 ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-700'}`}>
+                        {r.score}/{r.total} ({r.percentage}%)
+                      </span>
+                    </td>
+                    <td className="p-8 text-slate-400 text-sm text-right font-medium">{new Date(r.completedAt).toLocaleDateString()}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {showCreate && (
+        <div className="fixed inset-0 bg-emerald-950/20 backdrop-blur-xl z-[200] flex items-center justify-center p-4">
+          <div className={`w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-[4rem] shadow-2xl flex flex-col ${darkMode ? 'bg-slate-800 text-white' : 'bg-white'}`}>
+            <div className="p-12 space-y-10">
+              <div className="flex justify-between items-center">
+                <h2 className="text-4xl font-black tracking-tight">Шинэ шалгалт</h2>
+                <button onClick={() => setShowCreate(false)} className="bg-rose-50 p-2.5 rounded-2xl text-rose-500 hover:bg-rose-100 transition-colors"><XCircle size={32}/></button>
+              </div>
+
+              <div className="space-y-8">
+                <div className="flex items-center gap-6 p-6 rounded-3xl bg-emerald-50 dark:bg-slate-900 border-2 border-emerald-100 dark:border-slate-700">
+                  <div className={`p-4 rounded-2xl ${isLanguageMode ? 'bg-emerald-600 text-white' : 'bg-white text-emerald-600'}`}>
+                    <Languages size={24} />
+                  </div>
+                  <div className="flex-1">
+                    <p className="font-black text-lg">Хэлний шалгалт уу?</p>
+                    <p className="text-sm opacity-60">Өгүүлбэр зүй, орчуулгын асуултууд түлхүү орно.</p>
+                  </div>
+                  <button onClick={() => setIsLanguageMode(!isLanguageMode)} className={`w-16 h-8 rounded-full relative transition-all ${isLanguageMode ? 'bg-emerald-600' : 'bg-slate-300'}`}>
+                    <div className={`absolute top-1 w-6 h-6 bg-white rounded-full transition-all ${isLanguageMode ? 'right-1' : 'left-1'}`} />
+                  </button>
+                </div>
+
+                <div className="grid md:grid-cols-2 gap-8">
+                  <div className="space-y-3">
+                    <label className="text-[11px] font-black uppercase text-emerald-700/60 ml-3 tracking-widest">Шалгалтын гарчиг</label>
+                    <input type="text" className={`w-full p-6 rounded-3xl font-bold border-2 outline-none transition-all ${darkMode ? 'bg-slate-900 border-slate-700 focus:border-emerald-500' : 'bg-emerald-50/30 border-emerald-50 focus:border-emerald-200'}`} placeholder="Жишээ: Англи хэлний түвшин тогтоох" value={examForm.title} onChange={e => setExamForm({...examForm, title: e.target.value})} />
+                  </div>
+                  <div className="space-y-3">
+                    <label className="text-[11px] font-black uppercase text-emerald-700/60 ml-3 tracking-widest">{isLanguageMode ? 'Ямар хэл?' : 'Сэдэв (AI ашиглахад)'}</label>
+                    <input type="text" className={`w-full p-6 rounded-3xl font-bold border-2 outline-none transition-all ${darkMode ? 'bg-slate-900 border-slate-700 focus:border-emerald-500' : 'bg-emerald-50/30 border-emerald-50 focus:border-emerald-200'}`} placeholder={isLanguageMode ? "Жишээ: English" : "Сэдэв"} value={examForm.subject} onChange={e => setExamForm({...examForm, subject: e.target.value})} />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-8">
+                  <div className="space-y-3">
+                    <label className="text-[11px] font-black uppercase text-emerald-700/60 ml-3 tracking-widest">Хугацаа (мин)</label>
+                    <input type="number" className={`w-full p-6 rounded-3xl font-bold border-2 outline-none transition-all ${darkMode ? 'bg-slate-900 border-slate-700 focus:border-emerald-500' : 'bg-emerald-50/30 border-emerald-50 focus:border-emerald-200'}`} value={examForm.duration} onChange={e => setExamForm({...examForm, duration: e.target.value})} />
+                  </div>
+                  <div className="space-y-3">
+                    <label className="text-[11px] font-black uppercase text-emerald-700/60 ml-3 tracking-widest">Асуултын тоо</label>
+                    <input type="number" className={`w-full p-6 rounded-3xl font-bold border-2 outline-none transition-all ${darkMode ? 'bg-slate-900 border-slate-700 focus:border-emerald-500' : 'bg-emerald-50/30 border-emerald-50 focus:border-emerald-200'}`} value={examForm.qCount} onChange={e => setExamForm({...examForm, qCount: e.target.value})} />
+                  </div>
+                </div>
+
+                <button onClick={handleAI} disabled={isGen || !examForm.subject} className={`w-full p-6 rounded-3xl font-black flex items-center justify-center gap-3 transition-all ${isGen ? 'bg-slate-200 text-slate-400' : 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-xl shadow-emerald-500/20 active:scale-[0.98]'}`}>
+                  {isGen ? <Loader2 className="animate-spin"/> : <Zap/>} AI-аар {isLanguageMode ? 'өгүүлбэр зүйн асуулт' : 'асуулт'} бэлтгэх
+                </button>
+              </div>
+
+              {examForm.questions.length > 0 && (
+                <div className="space-y-6 pt-6 border-t border-emerald-50">
+                  <h4 className="font-black text-2xl tracking-tight">Үүссэн асуултууд ({examForm.questions.length})</h4>
+                  <div className="space-y-6 max-h-[300px] overflow-y-auto pr-3 custom-scrollbar">
+                    {examForm.questions.map((q, idx) => (
+                      <div key={idx} className={`p-8 rounded-[2rem] border-2 ${darkMode ? 'bg-slate-900 border-slate-700' : 'bg-[#fdfdfd] border-emerald-50'}`}>
+                        <p className="font-black text-lg mb-4"><span className="text-emerald-600 mr-2">#{idx+1}</span> {q.text}</p>
+                        <div className="grid grid-cols-2 gap-3">
+                          {q.options.map((o, i) => (
+                            <div key={i} className={`p-3 rounded-2xl text-sm font-bold border ${q.correct === i ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'border-slate-100 text-slate-400'}`}>{o}</div>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <button onClick={saveExam} className="w-full bg-emerald-600 text-white p-7 rounded-[2rem] font-black text-2xl shadow-2xl shadow-emerald-500/20 hover:bg-emerald-700 transition-all hover:scale-[1.02]">Шалгалтыг нийтлэх</button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StudentPortal({ exams, results, onStart, darkMode }) {
+  const [code, setCode] = useState('');
+  const [name, setName] = useState('');
+
+  const join = () => {
+    if (!name || !code) return;
+    const ex = exams.find(e => e.code === code);
+    if (ex) onStart({ ...ex, studentName: name });
+  };
+
+  return (
+    <div className="max-w-4xl mx-auto space-y-16">
+      <div className="bg-emerald-600 p-12 md:p-16 rounded-[4rem] text-white shadow-2xl relative overflow-hidden">
+        <div className="absolute top-0 right-0 w-64 h-64 bg-white/10 rounded-full -translate-y-1/2 translate-x-1/2 blur-3xl" />
+        <div className="relative z-10 space-y-10">
+          <h2 className="text-5xl md:text-7xl font-black tracking-tighter leading-none">Шалгалт эхлэх</h2>
+          <div className="grid md:grid-cols-2 gap-6">
+            <div className="space-y-2">
+              <label className="text-[11px] font-black uppercase text-emerald-100 tracking-widest ml-4">Таны нэр</label>
+              <input type="text" placeholder="Нэр" className="w-full bg-white/20 p-6 rounded-3xl text-xl font-bold placeholder:text-white/40 outline-none focus:bg-white/30 transition-all" value={name} onChange={e => setName(e.target.value)} />
+            </div>
+            <div className="space-y-2">
+              <label className="text-[11px] font-black uppercase text-emerald-100 tracking-widest ml-4">Шалгалтын код</label>
+              <input type="text" maxLength={6} placeholder="000000" className="w-full bg-white/20 p-6 rounded-3xl text-xl font-black text-center placeholder:text-white/40 outline-none focus:bg-white/30 transition-all tracking-[0.5em]" value={code} onChange={e => setCode(e.target.value)} />
+            </div>
+          </div>
+          <button onClick={join} className="w-full bg-white text-emerald-700 p-6 rounded-3xl font-black text-2xl hover:bg-emerald-50 transition-all active:scale-[0.98] shadow-xl">Шалгалт руу орох</button>
+        </div>
+      </div>
+
+      <div className="space-y-8">
+        <h3 className="text-3xl font-black tracking-tight flex items-center gap-3"><ClipboardList className="text-emerald-500" /> Миний дүнгийн түүх</h3>
+        <div className="grid sm:grid-cols-2 gap-6">
+          {results.length > 0 ? results.map(r => (
+            <div key={r.id} className={`p-8 rounded-[2.5rem] border flex justify-between items-center transition-all hover:scale-105 ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-emerald-50 shadow-sm'}`}>
+              <div>
+                <p className="text-[11px] font-black uppercase text-emerald-600 tracking-widest mb-1">{r.examTitle}</p>
+                <p className="font-bold text-slate-400 text-xs">{new Date(r.completedAt).toLocaleDateString()}</p>
+              </div>
+              <p className={`text-4xl font-black ${r.percentage >= 90 ? 'text-emerald-500' : 'text-slate-700'}`}>{r.percentage}%</p>
+            </div>
+          )) : (
+            <div className={`col-span-full p-20 rounded-[3rem] border-4 border-dashed text-center ${darkMode ? 'border-slate-800 text-slate-600' : 'border-emerald-50 text-emerald-200'}`}>
+               <BookOpen size={64} className="mx-auto mb-6 opacity-40" />
+               <p className="font-black uppercase tracking-widest text-sm opacity-50">Одоогоор дүн байхгүй байна</p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ExamSession({ exam, onFinish, user, darkMode }) {
+  const [curr, setCurr] = useState(0);
+  const [ans, setAns] = useState({});
+  const [timeLeft, setTimeLeft] = useState(exam.duration * 60);
+
+  useEffect(() => {
+    if (timeLeft <= 0) { finish(); return; }
+    const timer = setInterval(() => setTimeLeft(p => p - 1), 1000);
+    return () => clearInterval(timer);
+  }, [timeLeft]);
+
+  const finish = async () => {
+    let score = 0;
+    exam.questions.forEach((q, i) => { if(ans[i] === q.correct) score++; });
+    const resultData = {
+      examId: exam.id, examTitle: exam.title, studentId: user.uid, studentName: exam.studentName,
+      score, total: exam.questions.length,
+      percentage: Math.round((score / exam.questions.length) * 100),
+      completedAt: new Date().toISOString()
+    };
+    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'results'), resultData);
+    onFinish(resultData);
+  };
+
+  const q = exam.questions[curr];
+
+  return (
+    <div className="max-w-4xl mx-auto py-10 space-y-10">
+      <div className={`flex justify-between items-center p-8 rounded-[2.5rem] border sticky top-24 z-30 backdrop-blur-xl ${darkMode ? 'bg-slate-900/90 border-slate-700' : 'bg-white/80 border-emerald-50 shadow-sm'}`}>
+        <div className="flex-1 overflow-hidden pr-6">
+          <h2 className="text-2xl font-black truncate leading-tight">{exam.title}</h2>
+          <div className="flex items-center gap-2 mt-1">
+            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            <p className="text-emerald-600 font-black text-xs uppercase tracking-widest">{exam.studentName} {exam.isLanguage && "• Language Test"}</p>
+          </div>
+        </div>
+        <div className={`px-6 py-3 rounded-2xl font-black text-2xl flex items-center gap-2 shrink-0 ${timeLeft < 60 ? 'bg-rose-100 text-rose-600 animate-pulse' : 'bg-emerald-50 text-emerald-600'}`}>
+          <Timer size={24} /> {Math.floor(timeLeft/60)}:{(timeLeft%60).toString().padStart(2, '0')}
+        </div>
+      </div>
+
+      <div className="w-full bg-emerald-100 dark:bg-slate-800 h-3 rounded-full overflow-hidden">
+        <div className="h-full bg-emerald-600 transition-all duration-700 ease-out" style={{ width: `${((curr + 1) / exam.questions.length) * 100}%` }} />
+      </div>
+
+      <div className={`p-12 md:p-16 rounded-[4rem] border flex flex-col min-h-[550px] relative overflow-hidden ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-emerald-50 shadow-2xl'}`}>
+        <div className="flex gap-6 mb-12">
+          <span className="text-6xl font-black text-emerald-600 opacity-10">{(curr+1).toString().padStart(2, '0')}</span>
+          <h3 className="text-3xl font-black pt-4 leading-tight">{q.text}</h3>
+        </div>
+        <div className="grid gap-4 mb-16">
+          {q.options.map((o, i) => (
+            <button key={i} onClick={() => setAns({...ans, [curr]: i})} className={`w-full text-left p-6 rounded-3xl border-2 font-black text-lg transition-all flex items-center gap-5 ${ans[curr] === i ? 'border-emerald-600 bg-emerald-50 text-emerald-800 shadow-lg scale-[1.02]' : (darkMode ? 'border-slate-700 text-slate-300 hover:bg-slate-700' : 'border-emerald-50 text-slate-600 hover:bg-emerald-50/50')}`}>
+              <div className={`w-10 h-10 rounded-xl border-2 flex items-center justify-center text-sm font-black shrink-0 ${ans[curr] === i ? 'bg-emerald-600 border-emerald-600 text-white' : 'border-emerald-100'}`}>{String.fromCharCode(65+i)}</div>
+              {o}
+            </button>
+          ))}
+        </div>
+        <div className="mt-auto flex justify-between gap-6 pt-8 border-t border-emerald-50">
+          <button disabled={curr === 0} onClick={() => setCurr(curr-1)} className="px-8 py-4 font-black text-emerald-300 disabled:opacity-0 hover:text-emerald-600 transition-colors uppercase tracking-widest text-sm">Өмнөх</button>
+          {curr === exam.questions.length - 1 ? (
+            <button onClick={finish} className="bg-emerald-600 text-white px-12 py-5 rounded-3xl font-black text-xl shadow-xl hover:bg-emerald-700 active:scale-95 transition-all">Шалгалтыг дуусгах</button>
+          ) : (
+            <button onClick={() => setCurr(curr+1)} className={`px-12 py-5 rounded-3xl font-black transition-all active:scale-95 text-lg ${darkMode ? 'bg-slate-900 text-white' : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'}`}>Дараагийн асуулт</button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ResultSummary({ result, onBack, darkMode }) {
+  const isA = result.percentage >= 90;
+  const [showSmile, setShowSmile] = useState(false);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setShowSmile(true), 500);
+    return () => clearTimeout(timer);
+  }, []);
+
+  return (
+    <div className="max-w-4xl mx-auto py-12 animate-in fade-in zoom-in-95 duration-700">
+      <div className={`p-16 md:p-24 rounded-[5rem] text-center space-y-12 shadow-2xl relative overflow-hidden ${darkMode ? 'bg-slate-800' : 'bg-white border-2 border-emerald-50'}`}>
+        
+        {isA && (
+          <div className="absolute inset-0 pointer-events-none overflow-hidden">
+             {[...Array(30)].map((_, i) => (
+               <div key={i} className="absolute animate-bounce" style={{
+                 top: `${Math.random()*100}%`, left: `${Math.random()*100}%`, 
+                 animationDelay: `${Math.random()*3}s`, animationDuration: `${Math.random()*2 + 2}s`
+               }}>
+                 <PartyPopper size={Math.random()*24+12} className="text-emerald-400 opacity-30" />
+               </div>
+             ))}
+          </div>
+        )}
+
+        <div className="space-y-6 relative z-10">
+          <div className={`transition-all duration-1000 transform ${showSmile ? 'scale-110 opacity-100' : 'scale-50 opacity-0'}`}>
+            <div className={`w-40 h-40 rounded-[2.5rem] flex items-center justify-center mx-auto shadow-2xl relative rotate-3 ${isA ? 'bg-emerald-500 shadow-emerald-500/20' : 'bg-slate-200 shadow-slate-200/20'}`}>
+              {isA ? <Smile size={100} className="text-white" /> : <Frown size={100} className="text-slate-500" />}
+              {isA && <Sparkles className="absolute -top-5 -right-5 text-yellow-400 animate-spin" size={48} />}
+            </div>
+          </div>
+          <div className="space-y-2">
+            <h2 className={`text-6xl md:text-8xl font-black tracking-tighter uppercase ${isA ? 'text-emerald-600' : 'text-slate-700'}`}>
+              {isA ? 'ГАЙХАЛТАЙ! 🎉' : 'БОЛОМЖ БИЙ 💪'}
+            </h2>
+            <p className="text-xl md:text-2xl font-bold text-slate-400 uppercase tracking-widest">{isA ? 'Чи шалгалтыг амжилттай давлаа!' : 'Дахиад нэг оролдоод үзээрэй!'}</p>
+          </div>
+        </div>
+
+        <div className={`p-12 rounded-[4rem] inline-block min-w-[360px] border-4 relative z-10 transition-all hover:scale-105 ${isA ? 'border-emerald-500 bg-emerald-50/30' : 'border-slate-200 bg-slate-50/50'}`}>
+           <p className="text-xs font-black text-emerald-800/40 uppercase tracking-widest mb-4">Таны авсан оноо</p>
+           <h3 className={`text-[10rem] font-black leading-none ${isA ? 'text-emerald-600' : 'text-slate-700'}`}>{result.percentage}<span className="text-4xl opacity-40">%</span></h3>
+           <div className="flex flex-col items-center gap-4 mt-8">
+             <div className="h-3 w-full max-w-[200px] bg-slate-200 rounded-full overflow-hidden">
+                <div className={`h-full transition-all duration-1000 ${isA ? 'bg-emerald-600' : 'bg-slate-500'}`} style={{ width: `${result.percentage}%` }} />
+             </div>
+             <p className="text-2xl font-black opacity-40">{result.score} / {result.total}</p>
+           </div>
+        </div>
+
+        <div className="pt-10 relative z-10">
+          <button onClick={onBack} className="bg-emerald-600 text-white px-16 py-6 rounded-[2.5rem] font-black text-2xl flex items-center justify-center gap-4 mx-auto hover:scale-105 active:scale-95 transition-all shadow-2xl shadow-emerald-500/30">
+            <Home size={32} /> НҮҮР ХУУДАС
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
